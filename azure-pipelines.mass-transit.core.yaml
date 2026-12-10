@@ -2,6 +2,16 @@ trigger:
     branches:
         include:
             - main
+    paths:
+        include:
+            - src/MassTransit/**
+            - src/MassTransit.Abstractions/**
+            - azure-pipelines.mass-transit.core.yaml
+            - Directory.Build.props
+            - Directory.Packages.props
+            - signing.props
+            - MassTransit.snk
+            - src/Directory.Build.props
 
 pr: none
 

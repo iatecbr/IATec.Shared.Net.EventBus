@@ -232,34 +232,98 @@ public IActionResult HandleOrderCreated()
 
 ### 5. Reprocessando mensagens da DLQ
 
-A DLQ entra em ação automaticamente quando o SNS não consegue entregar ao endpoint (timeout, 5xx, endpoint offline). Para reprocessar mensagens da DLQ, crie um consumer SQS tradicional:
+A DLQ entra em ação automaticamente quando o SNS não consegue entregar ao endpoint (timeout, 5xx, endpoint offline) após esgotar o `MaxReceiveCount`.
+
+#### Por que a DLQ é por subscription (e não por tópico)
+
+A documentação oficial da AWS deixa claro que a DLQ é anexada à **subscription**, não ao tópico, porque a entrega acontece no nível da subscription — isso permite identificar o endpoint de destino original de cada mensagem. (Fonte: [Amazon SNS dead-letter queues](https://docs.aws.amazon.com/sns/latest/dg/sns-dead-letter-queues.html). Conteúdo parafraseado para conformidade de licenciamento.)
+
+Essa característica tem uma consequência prática importante quando **vários webhooks estão inscritos no mesmo tópico**:
+
+- O SNS entrega uma cópia da mensagem para cada subscription de forma independente, com tentativas e RedrivePolicy próprios.
+- Se um webhook falha e os demais entregam com sucesso, **apenas a cópia da subscription que falhou** vai para a DLQ.
+- As subscriptions que entregaram não colocam nada na DLQ.
+
+> **Nunca republique no tópico para reprocessar.** Publicar de novo no tópico refaz o fan-out do SNS e reentrega a mensagem a **todas** as subscriptions — inclusive os webhooks que já processaram com sucesso, causando processamento duplicado. O reprocessamento deve ser direcionado somente ao destinatário que falhou.
+
+#### DLQ dedicada por webhook
+
+Com múltiplos webhooks no mesmo tópico, o nome padrão da DLQ é derivado do tópico (`{TopicName}-http-dlq`), então todas as subscriptions compartilhariam a mesma fila e as mensagens mortas ficariam misturadas. Para saber exatamente de qual webhook veio cada mensagem morta, defina um `DeadLetterQueueName` distinto por subscription:
+
+```csharp
+cfg.SubscribeTopicToHttpEndpoint<OrderCreatedEvent>(webhookAUrl, s =>
+{
+    s.DeadLetterQueueEnabled = true;
+    s.DeadLetterQueueName = "orders-webhook-a-dlq";
+});
+
+cfg.SubscribeTopicToHttpEndpoint<OrderCreatedEvent>(webhookBUrl, s =>
+{
+    s.DeadLetterQueueEnabled = true;
+    s.DeadLetterQueueName = "orders-webhook-b-dlq";
+});
+```
+
+#### Padrão recomendado pela AWS para drenar a DLQ
+
+A DLQ é uma fila SQS comum. Segundo a documentação da AWS, existem duas formas de mover mensagens para fora de uma DLQ (ambas parafraseadas da [documentação oficial](https://docs.aws.amazon.com/sns/latest/dg/sns-dead-letter-queues.html) para conformidade de licenciamento):
+
+1. **Lambda como event source da DLQ** — conecta uma função Lambda à DLQ, que a drena automaticamente, sem você escrever a lógica de consumo do SQS.
+2. **Consumer próprio** — usar a API do SQS, o AWS SDK ou a CLI para fazer o polling, o processamento e a deleção das mensagens.
+
+Em ambos os casos, como a origem da entrega é uma **subscription HTTP** (e não uma fila SQS), **a reentrega ao webhook é responsabilidade da sua aplicação**: você lê a mensagem da DLQ e faz o `POST` de volta ao endpoint HTTP específico que falhou.
+
+> **O "redrive to source" nativo do SQS não serve aqui.** O recurso de DLQ redrive do SQS (`StartMessageMoveTask` / "Redrive to source" no console) devolve mensagens à *fila de origem*. No fluxo SNS → webhook HTTP não existe fila de origem — a origem é a subscription HTTP — então esse redrive automático não reentrega ao webhook. Use uma das duas opções acima.
+
+#### Atenção ao formato: envelope SNS vs payload cru
+
+Com `RawMessageDelivery = false` (recomendado para validação de assinatura), o que caiu na DLQ é o **envelope SNS completo** (JSON com `Type`, `MessageId`, `TopicArn`, `Message`, `Signature`, etc.), não o payload de negócio puro. Ao reentregar ao webhook você tem duas escolhas:
+
+- Reentregar o **envelope como está** — fiel ao formato original, mas a assinatura SNS tem validade e pode já estar expirada, o que faria o webhook recusar se a validação for estrita.
+- Extrair o campo `Message` do envelope e reentregar o **payload de negócio**, marcando a requisição como "replay" (por exemplo via header próprio) para que o webhook pule a validação de assinatura nesse caminho de reprocessamento.
+
+Isso reforça a necessidade de o **webhook ser idempotente** (ver seção [Idempotência](#idempotência) abaixo): use um identificador estável (o `MessageId` do SNS ou um id de negócio no payload) para que reentregas não causem efeito duplicado.
+
+#### Exemplo: consumer próprio drenando a DLQ
+
+Uma das formas de implementar a opção 2 (consumer próprio) é configurar um receive endpoint do MassTransit apontando para a fila DLQ e reentregar ao webhook de dentro dele:
 
 ```csharp
 public class OrderCreatedDlqConsumer : IConsumer<OrderCreatedEvent>
 {
+    readonly IHttpClientFactory _httpClientFactory;
     readonly ILogger<OrderCreatedDlqConsumer> _logger;
 
-    public OrderCreatedDlqConsumer(ILogger<OrderCreatedDlqConsumer> logger)
+    public OrderCreatedDlqConsumer(IHttpClientFactory httpClientFactory, ILogger<OrderCreatedDlqConsumer> logger)
     {
+        _httpClientFactory = httpClientFactory;
         _logger = logger;
     }
 
     public async Task Consume(ConsumeContext<OrderCreatedEvent> context)
     {
-        _logger.LogWarning(
-            "Reprocessing failed delivery for Order {OrderId}",
-            context.Message.OrderId);
+        _logger.LogWarning("Reprocessing failed delivery for Order {OrderId}", context.Message.OrderId);
 
-        // Reprocessar mensagem que falhou na entrega HTTP...
+        // Reentrega DIRETA ao webhook que falhou (não ao tópico).
+        var client = _httpClientFactory.CreateClient("webhook-replay");
+        var response = await client.PostAsJsonAsync("https://api.myapp.com/webhooks/orders", context.Message, context.CancellationToken);
+        response.EnsureSuccessStatusCode();
     }
 }
 
-// Registrar o consumer na fila DLQ
-cfg.ReceiveEndpoint("production_OrderCreatedEvent-http-dlq", e =>
+// Registrar o consumer na fila DLQ específica da subscription
+cfg.ReceiveEndpoint("production_orders-webhook-a-dlq", e =>
 {
     e.ConfigureConsumer<OrderCreatedDlqConsumer>(context);
 });
 ```
+
+> Se o consumidor da DLQ falhar ao reentregar, a mensagem segue as regras de retry/erro do próprio endpoint SQS. Avalie uma política de retry e, se necessário, uma DLQ secundária para o consumer de reprocessamento.
+
+#### Retenção e monitoramento (recomendações AWS)
+
+- **Retenção de 14 dias**: a AWS recomenda a retenção máxima de 14 dias para a DLQ. A extensão já cria a fila com esse valor (ver [Recursos AWS Criados](#recursos-aws-criados)).
+- **Alarme no CloudWatch**: a AWS orienta usar a métrica `ApproximateNumberOfMessagesVisible` (que captura mensagens que chegaram à DLQ por falha de processamento) e **não** `NumberOfMessagesSent`. Configure um alarme com threshold ≥ 1 para ser notificado quando houver mensagens mortas.
 
 ### Fluxo Resumido
 
